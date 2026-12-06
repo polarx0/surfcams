@@ -30,7 +30,7 @@
     },
     "bc_ofir": {
       "name": "Ofir | Beachcam",
-      "status": "online"
+      "status": "offline"
     },
     "ofir": {
       "name": "Ofir",
@@ -42,7 +42,7 @@
     },
     "agucadoura": {
       "name": "Aguçadoura HD",
-      "status": "online"
+      "status": "offline"
     },
     "ferrari": {
       "name": "Póvoa de Varzim - Ferrari HD",
@@ -58,7 +58,7 @@
     },
     "arvore": {
       "name": "Praia de Árvore - Areal HD",
-      "status": "offline"
+      "status": "online"
     },
     "mindelo": {
       "name": "Mindelo",
