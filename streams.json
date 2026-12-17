@@ -30,7 +30,7 @@
     },
     "bc_ofir": {
       "name": "Ofir | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "ofir": {
       "name": "Ofir",
@@ -98,7 +98,7 @@
     },
     "matosinhos": {
       "name": "Matosinhos HD",
-      "status": "online"
+      "status": "offline"
     },
     "vagas": {
       "name": "Matosinhos - Vagas Bar HD",
