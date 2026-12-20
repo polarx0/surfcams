@@ -22,6 +22,9 @@ const orientationProtectedVideos = new WeakSet();
 const forecastCache = {};
 const FAVORITES_STORAGE_KEY = "norte-surf-cam-favorites";
 const FILTER_STORAGE_KEY = "norte-surf-cam-filter";
+const LOCATION_BLOCKED_MESSAGE = "Location access is blocked. Allow location access for this website to use Nearby. Your location stays in your browser and is never stored or sent anywhere.";
+const LOCATION_RESTORE_MESSAGE = "Tap Nearby to update your location.";
+const NEARBY_OFFLINE_RADIUS_KM = 20;
 let favoriteKeys = new Set();
 let bestCameraKeys = new Set();
 // Page memory only: never persist or send the user's location.
@@ -29,6 +32,7 @@ let nearbyLocation = null;
 let nearbyLocationPending = false;
 let nearbyLocationMessage = "";
 let appliedNearbyLimit = null;
+let offlineCards = null;
 const TOKEN_LIFETIME_SECONDS = 300;
 const TOKEN_REFRESH_BUFFER_SECONDS = 75;
 const TOKEN_RETRY_SECONDS = 15;
@@ -330,8 +334,9 @@ function updateForecastInCard(card, data) {
 }
 
 function updateDashboardStats() {
-  const cards = Array.from(document.querySelectorAll(".cam"));
-  const liveCount = cards.length;
+  const liveCards = Array.from(document.querySelectorAll(".cam"));
+  const cards = Array.from(document.querySelectorAll(".forecast-card"));
+  const liveCount = liveCards.length;
   const totalCount = liveCount + document.querySelectorAll(".offline-item").length;
   const liveStatusEl = document.getElementById("live-status-count");
   const totalStatusEl = document.getElementById("total-camera-count");
@@ -356,7 +361,7 @@ function updateDashboardStats() {
 }
 
 function nearbyCameraLimit() {
-  return window.matchMedia("(max-width: 700px)").matches ? 6 : 9;
+  return window.matchMedia("(max-width: 700px)").matches ? 8 : 9;
 }
 
 function validNearbyCoords(coords) {
@@ -375,31 +380,63 @@ function haversineDistanceKm(from, to) {
 
 function nearestCameras() {
   if (!nearbyLocation) return new Map();
-  return new Map(Array.from(document.querySelectorAll(".cam"))
+  const ranked = Array.from(document.querySelectorAll(".cam, .offline-item"))
     .map(card => ({ card, coords: forecastCoordsForCard(card) }))
     .filter(item => validNearbyCoords(item.coords))
     .map(item => ({ card: item.card, distance: haversineDistanceKm(nearbyLocation, item.coords) }))
-    .sort((a, b) => a.distance - b.distance)
-    .slice(0, nearbyCameraLimit())
-    .map((item, index) => [item.card, { distance: item.distance, order: index }]));
+    .sort((a, b) => a.distance - b.distance);
+  const online = ranked
+    .filter(item => item.card.classList.contains("cam"))
+    .slice(0, nearbyCameraLimit());
+  const offline = ranked
+    .filter(item => item.card.classList.contains("offline-item")
+      && item.distance <= NEARBY_OFFLINE_RADIUS_KM);
+  return new Map([
+    ...online.map((item, index) => [item.card, { distance: item.distance, order: index }]),
+    ...offline.map((item, index) => [item.card, { distance: item.distance, order: index }])
+  ]);
 }
 
 function formatNearbyDistance(distance) {
   return (distance < 10 ? distance.toFixed(1) : Math.round(distance)) + " km";
 }
 
+function allOfflineCards() {
+  if (!offlineCards) offlineCards = Array.from(document.querySelectorAll(".offline-item"));
+  return offlineCards;
+}
+
+function arrangeOfflineCards() {
+  const target = document.querySelector(".offline-list");
+  if (target) {
+    allOfflineCards().forEach(card => {
+      if (card.parentElement !== target) target.appendChild(card);
+    });
+  }
+}
+
+function distanceLabelHost(card) {
+  return card.querySelector("h2") || card.querySelector(".offline-main");
+}
+
 function requestNearbyLocation() {
   if (nearbyLocation || nearbyLocationPending) return;
   nearbyLocationPending = true;
   nearbyLocationMessage = "";
+  if (!navigator.geolocation) {
+    nearbyLocationPending = false;
+    nearbyLocationMessage = "Location is not available in this browser.";
+    return;
+  }
   const finish = (coords, error) => {
     nearbyLocationPending = false;
     if (validNearbyCoords(coords)) {
       nearbyLocation = coords;
       nearbyLocationMessage = "";
     } else {
-      nearbyLocationMessage = error?.code === 1
-        ? "Location access is needed to show nearby cameras. Your location is used only in your browser and is not stored or sent anywhere."
+      nearbyLocationMessage = error && error.code != null
+        && error.code === error.PERMISSION_DENIED
+        ? LOCATION_BLOCKED_MESSAGE
         : "Could not determine your location. Your location is never stored or sent anywhere.";
     }
     // A late result must not reactivate Nearby after the user switches away.
@@ -409,7 +446,7 @@ function requestNearbyLocation() {
     navigator.geolocation.getCurrentPosition(
       position => finish([position.coords.latitude, position.coords.longitude]),
       error => finish(null, error),
-      { enableHighAccuracy: false, timeout: 10000, maximumAge: 0 }
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
     );
   } catch (error) {
     finish(null, error);
@@ -420,10 +457,14 @@ function filterCams() {
   const query = (document.getElementById("cam-search")?.value || "").trim().toLowerCase();
   const filter = document.querySelector(".filter-chip.active")?.dataset.filter || "all";
   document.body.dataset.cameraFilter = filter;
+  arrangeOfflineCards();
   const nearby = filter === "nearby" ? nearestCameras() : new Map();
   appliedNearbyLimit = filter === "nearby" ? nearbyCameraLimit() : null;
   let visible = 0;
-  document.querySelectorAll(".cam").forEach(card => {
+  let visibleOnline = 0;
+  let visibleOffline = 0;
+  document.querySelectorAll(".cam, .offline-item").forEach(card => {
+    const isOffline = card.classList.contains("offline-item");
     const nearest = nearby.get(card);
     // CSS ordering preserves the original DOM order for all other filters.
     card.style.order = nearest ? String(nearest.order) : "";
@@ -431,7 +472,7 @@ function filterCams() {
     if (nearest && !distanceLabel) {
       distanceLabel = document.createElement("small");
       distanceLabel.className = "nearby-distance";
-      card.querySelector("h2")?.appendChild(distanceLabel);
+      distanceLabelHost(card)?.appendChild(distanceLabel);
     }
     if (distanceLabel) {
       distanceLabel.hidden = !nearest;
@@ -442,18 +483,39 @@ function filterCams() {
       || (filter === "best" && bestCameraKeys.has(card.dataset.key))
       || (filter === "favorites" && favoriteKeys.has(card.dataset.key))
       || (filter === "nearby" && nearby.has(card));
-    card.hidden = !(matchesSearch && matchesFilter);
-    if (!card.hidden) visible++;
+    card.hidden = filter === "all"
+      ? (isOffline ? false : !matchesSearch)
+      : !(matchesSearch && matchesFilter);
+    if (!card.hidden && (!isOffline || filter !== "all")) {
+      visible++;
+      if (isOffline) visibleOffline++;
+      else visibleOnline++;
+    }
   });
+  const offlineSection = document.querySelector(".offline-section");
+  if (offlineSection) offlineSection.hidden = filter !== "all" && visibleOffline === 0;
+  const offlineCount = document.querySelector(".offline-count");
+  if (offlineCount) {
+    const count = filter === "all" ? allOfflineCards().length : visibleOffline;
+    offlineCount.textContent = count + " unavailable";
+  }
   const empty = document.getElementById("empty-state");
   if (empty) {
-    empty.hidden = visible !== 0;
+    const locationStatusVisible = filter === "nearby"
+      && Boolean(nearbyLocationPending || nearbyLocationMessage);
+    empty.hidden = visible !== 0 || locationStatusVisible;
     empty.textContent = filter === "nearby"
-      ? nearbyLocationMessage || (nearbyLocationPending ? "Finding nearby cameras…"
-        : "No nearby spots found. Try another search.")
+      ? "No nearby spots found. Try another search."
       : "No spots found. Try another search.";
   }
-  updateCameraSectionHeading(filter, visible, query);
+  const locationStatus = document.getElementById("location-message");
+  if (locationStatus) {
+    locationStatus.textContent = filter === "nearby"
+      ? nearbyLocationMessage || (nearbyLocationPending ? "Getting your location…" : "")
+      : "";
+    locationStatus.hidden = !locationStatus.textContent;
+  }
+  updateCameraSectionHeading(filter, visibleOnline, query);
   syncLazyCams();
 }
 
@@ -462,8 +524,7 @@ function setFilter(button) {
   button.classList.add("active");
   nearbyLocationMessage = "";
   try {
-    // Reload always starts at All if Nearby was the last manually selected filter.
-    localStorage.setItem(FILTER_STORAGE_KEY, button.dataset.filter === "nearby" ? "all" : button.dataset.filter);
+    localStorage.setItem(FILTER_STORAGE_KEY, button.dataset.filter);
   } catch (e) {
     console.warn("Could not save camera filter", e);
   }
@@ -475,13 +536,38 @@ function restoreFilter() {
   let filter = "all";
   try {
     const stored = localStorage.getItem(FILTER_STORAGE_KEY);
-    if (["all", "favorites", "best"].includes(stored)) filter = stored;
+    if (["all", "favorites", "best", "nearby"].includes(stored)) filter = stored;
   } catch (e) {
     // Keep the default when storage is unavailable.
   }
   document.querySelectorAll(".filter-chip").forEach(button => {
     button.classList.toggle("active", button.dataset.filter === filter);
   });
+  if (filter !== "nearby") return;
+
+  nearbyLocationMessage = LOCATION_RESTORE_MESSAGE;
+  if (!navigator.permissions?.query) return;
+  try {
+    navigator.permissions.query({ name: "geolocation" }).then(permission => {
+      if (document.querySelector(".filter-chip.active")?.dataset.filter !== "nearby") return;
+      if (permission.state === "granted") {
+        nearbyLocationMessage = "";
+        requestNearbyLocation();
+      } else if (permission.state === "denied") {
+        nearbyLocationMessage = LOCATION_BLOCKED_MESSAGE;
+      } else {
+        nearbyLocationMessage = LOCATION_RESTORE_MESSAGE;
+      }
+      filterCams();
+    }).catch(() => {
+      if (document.querySelector(".filter-chip.active")?.dataset.filter === "nearby") {
+        nearbyLocationMessage = LOCATION_RESTORE_MESSAGE;
+        filterCams();
+      }
+    });
+  } catch (error) {
+    nearbyLocationMessage = LOCATION_RESTORE_MESSAGE;
+  }
 }
 
 function updateCameraSectionHeading(filter, visible, query) {
@@ -532,8 +618,8 @@ function setupFavorites() {
     favoriteKeys = new Set();
   }
 
-  document.querySelectorAll(".cam").forEach(card => {
-    const heading = card.querySelector("h2");
+  document.querySelectorAll(".cam, .offline-item").forEach(card => {
+    const heading = card.querySelector("h2") || card.querySelector(".offline-main");
     if (!heading || heading.querySelector(".favorite-toggle")) return;
     const button = document.createElement("button");
     button.type = "button";
@@ -1027,7 +1113,7 @@ const MAP_COORDS = {
   leca_aterro:[41.217,-8.714], leca:[41.195,-8.708], matosinhos:[41.175,-8.692],
   vagas:[41.173,-8.691], cabedelo:[41.140,-8.673], espinho:[41.007,-8.646],
   espinho_aerea:[41.006,-8.646], silvalde:[40.987,-8.650], cortegaca_vila:[40.940,-8.656],
-  barra_norte:[40.642,-8.748], mira:[40.455,-8.802], figueira_cabedelo:[40.143,-8.866]
+  barra_norte:[40.642,-8.748], mira:[40.455,-8.802], figueira_cabedelo:[40.143,-8.866], nazare_norte:[39.608,-9.086], nazare:[39.600,-9.075], nazare_sul:[39.584,-9.077]
 };
 
 const CAMERA_MAP_COORDS = {
@@ -1053,7 +1139,9 @@ const CAMERA_MAP_COORDS = {
   mira:[40.455642,-8.802621], bc_mira:[40.455642,-8.802621], bc_tocha:[40.329393,-8.841991],
   bc_murtinheira:[40.209177,-8.897205], bc_figueira_buarcos:[40.160407,-8.869425],
   bc_figueira_panoramica:[40.153,-8.869],
-  figueira_cabedelo:[40.135956,-8.86271], bc_figueira_cabedelo:[40.135956,-8.86271]
+  figueira_cabedelo:[40.135956,-8.86271], bc_figueira_cabedelo:[40.135956,-8.86271],
+  nazare_norte:[39.608,-9.086], nazare:[39.600,-9.075], nazare_sul:[39.584,-9.077],
+  bc_nazare_norte:[39.608,-9.086], bc_nazare_panoramica:[39.608,-9.086], bc_nazare_forte:[39.604,-9.085], bc_nazare_guilhim:[39.604,-9.085], bc_nazare_canhao:[39.604,-9.085], bc_nazare_baia:[39.604,-9.085], bc_nazare_vila:[39.600,-9.075]
 };
 
 function setupMapLinks() {
@@ -1367,6 +1455,7 @@ a { color:#8ecbff; }
   font-size:11px;
 }
 .offline-item.is-pumping { border-color:rgba(132,224,198,.3); }
+.offline-item.is-favorite { background:#152520; border-color:rgba(132,224,198,.22); }
 .offline-main {
   display:flex;
   align-items:center;
@@ -1387,6 +1476,9 @@ a { color:#8ecbff; }
   text-overflow:ellipsis;
   white-space:nowrap;
 }
+.offline-indicator { flex:0 0 auto; padding:2px 5px; border-radius:4px; background:rgba(255,255,255,.055); color:var(--muted); font-size:9px; font-weight:700; text-transform:uppercase; }
+.offline-item .favorite-toggle { flex:0 0 auto; margin:-4px 0 -4px auto; }
+.offline-item .nearby-distance { order:3; }
 .offline-item .source-link {
   position:absolute;
   right:10px;
@@ -1477,10 +1569,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
 .direction-icon { display:inline-grid; place-items:center; width:22px; height:22px; margin-right:7px; border:1px solid var(--line); border-radius:50%; color:var(--mint); font-size:13px; line-height:1; transform:rotate(var(--direction)); vertical-align:middle; }
 .footer-credit { max-width:1400px; margin:0 auto; }
 #empty-state { margin:10px auto 50px; color:var(--muted); text-align:center; }
+.location-message { max-width:680px; margin:6px 0 2px; color:var(--muted); font-size:.95rem; font-weight:400; line-height:1.45; }
 [hidden] { display:none !important; }
 @media (max-width:980px) { .grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:980px) { .offline-list { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:700px) { .header-bar { display:grid; grid-template-columns:minmax(0,1fr) auto; height:auto; min-height:52px; padding:8px 10px; gap:8px 10px; } .brand { min-width:0; } .brand-mark { width:22px; height:22px; border-radius:5px; } .header-actions { grid-column:2; grid-row:1; justify-self:end; gap:8px; width:max-content; margin-left:0; } .live-status { font-size:11px; } .live-status:before { width:6px; height:6px; box-shadow:none; } .refresh-all-icon { width:14px; height:14px; font-size:13px; } .header-search { grid-column:1; grid-row:2; width:100%; max-width:none; margin-left:0; } .header-filters { grid-column:2; grid-row:2; justify-self:end; gap:3px; } .filter-chip { height:34px; padding:0 5px; font-size:10px; } .camera-section { padding:12px 10px 0; } .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; padding:0 10px 28px; } .cam h2 { min-width:0; padding:7px 8px; font-size:10px; } .cam h2 > span:not(.favorite-toggle) { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .cam-footer { gap:3px; padding:6px 5px; font-size:8px; overflow-x:auto; } .forecast-pill,.energy-pill,.nearshore-energy-pill,.wind-pill { padding:3px; } .source-link { margin-left:auto; } video { min-height:0; } .offline-section { padding:0 10px 18px; } .offline-list { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; } .camera-heading,.offline-heading { margin-bottom:7px; } .offline-item { gap:6px; padding:7px; } .offline-stats { flex-wrap:nowrap; gap:3px; padding-right:58px; } .offline-item .source-link { right:7px; bottom:10px; margin-left:0; font-size:9px; } }
+@media (max-width:700px) { .location-message { max-width:36rem; font-size:.9rem; } }
 
 /* Compact release notes; native disclosure keeps this independent of camera logic. */
 .latest-updates { max-width:1440px; margin:0 auto 12px; padding:0 clamp(16px,3vw,40px); color:var(--muted); font-size:12px; line-height:1.6; }
@@ -1525,7 +1619,7 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <button class="filter-chip" data-filter="nearby" onclick="setFilter(this)">Nearby</button>
   </div>
   <div class="header-actions">
-    <span class="live-status"><span id="live-status-count">40</span>/<span id="total-camera-count">51</span> online</span>
+    <span class="live-status"><span id="live-status-count">42</span>/<span id="total-camera-count">61</span> online</span>
     <button class="refresh-icon refresh-all-icon" onclick="refreshAll()" title="Refresh all cameras">↻</button>
   </div>
 </header>
@@ -1533,8 +1627,9 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
 <section class="camera-section" aria-labelledby="camera-section-title">
   <div class="camera-heading" id="camera-section-title">
     <span id="camera-section-title-text">Online cameras</span>
-    <span class="camera-count" id="camera-section-count">40 online</span>
+    <span class="camera-count" id="camera-section-count">42 online</span>
   </div>
+  <p id="location-message" class="location-message" role="status" aria-live="polite" hidden></p>
 </section>
 
 <p id="empty-state" role="status" aria-live="polite" hidden>No spots found. Try another search.</p>
@@ -1845,25 +1940,9 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Matosinhos - Vagas Bar HD" data-key="vagas" data-forecast-key="vagas">
-  <h2>Matosinhos - Vagas Bar HD</h2>
-  <video id="video19" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('vagas')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('vagas')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video19')" title="Refresh">↻</button>
-    <span class="sep">|</span>
-    <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/matosinhos-vagas-bar" target="_blank">Surftotal</a>
-  </div>
-</div>
-
 <div class="cam forecast-card" data-name="Praia Canide Norte/Sul" data-key="canide" data-forecast-key="cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bccanidelo/playlist.m3u8">
   <h2>Praia Canide Norte/Sul</h2>
-  <video id="video20" controls autoplay muted playsinline preload="none"></video>
+  <video id="video19" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('cabedelo')" title="Forecast">☆☆☆☆☆</button>
     <span class="sep">|</span>
@@ -1871,7 +1950,7 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <span class="wind-pill">-- m/s</span>
     <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video20')" title="Refresh">↻</button>
+    <button class="refresh-icon" onclick="refreshCam('video19')" title="Refresh">↻</button>
     <span class="sep">|</span>
     <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-canide-norte-sul/" target="_blank">Beachcam</a>
   </div>
@@ -1879,6 +1958,22 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
 
 <div class="cam forecast-card" data-name="Espinho | Panorâmica" data-key="bc_espinho" data-forecast-key="espinho" data-direct-stream="https://video-auth1.iol.pt/beachcam/espinho/playlist.m3u8">
   <h2>Espinho | Panorâmica</h2>
+  <video id="video20" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('espinho')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('espinho')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video20')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-espinho/" target="_blank">Beachcam</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Espinho HD" data-key="espinho" data-forecast-key="espinho">
+  <h2>Espinho HD</h2>
   <video id="video21" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('espinho')" title="Forecast">☆☆☆☆☆</button>
@@ -1889,29 +1984,13 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video21')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-espinho/" target="_blank">Beachcam</a>
-  </div>
-</div>
-
-<div class="cam forecast-card" data-name="Espinho HD" data-key="espinho" data-forecast-key="espinho">
-  <h2>Espinho HD</h2>
-  <video id="video22" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('espinho')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('espinho')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video22')" title="Refresh">↻</button>
-    <span class="sep">|</span>
     <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/espinho-hd" target="_blank">Surftotal</a>
   </div>
 </div>
 
 <div class="cam forecast-card" data-name="Espinho vista aérea HD" data-key="espinho_aerea" data-forecast-key="espinho_aerea">
   <h2>Espinho vista aérea HD</h2>
-  <video id="video23" controls autoplay muted playsinline preload="none"></video>
+  <video id="video22" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('espinho_aerea')" title="Forecast">☆☆☆☆☆</button>
     <span class="sep">|</span>
@@ -1919,7 +1998,7 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <span class="wind-pill">-- m/s</span>
     <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video23')" title="Refresh">↻</button>
+    <button class="refresh-icon" onclick="refreshCam('video22')" title="Refresh">↻</button>
     <span class="sep">|</span>
     <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/espinho-vista-aerea" target="_blank">Surftotal</a>
   </div>
@@ -1927,6 +2006,22 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
 
 <div class="cam forecast-card" data-name="Espinho | Silvalde Beachcam" data-key="bc_silvalde" data-forecast-key="silvalde" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcsilvade/playlist.m3u8">
   <h2>Espinho | Silvalde Beachcam</h2>
+  <video id="video23" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('silvalde')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('silvalde')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video23')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/espinho-silvalde/" target="_blank">Beachcam</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Espinho - Silvalde HD" data-key="silvalde" data-forecast-key="silvalde">
+  <h2>Espinho - Silvalde HD</h2>
   <video id="video24" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('silvalde')" title="Forecast">☆☆☆☆☆</button>
@@ -1937,12 +2032,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video24')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/espinho-silvalde/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/espinho-silvalde" target="_blank">Surftotal</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Espinho - Silvalde HD" data-key="silvalde" data-forecast-key="silvalde">
-  <h2>Espinho - Silvalde HD</h2>
+<div class="cam forecast-card" data-name="Esmoriz" data-key="bc_esmoriz" data-forecast-key="silvalde" data-direct-stream="https://video-auth1.iol.pt/beachcam/esmoriz/playlist.m3u8">
+  <h2>Esmoriz</h2>
   <video id="video25" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('silvalde')" title="Forecast">☆☆☆☆☆</button>
@@ -1953,28 +2048,28 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video25')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/espinho-silvalde" target="_blank">Surftotal</a>
-  </div>
-</div>
-
-<div class="cam forecast-card" data-name="Esmoriz" data-key="bc_esmoriz" data-forecast-key="silvalde" data-direct-stream="https://video-auth1.iol.pt/beachcam/esmoriz/playlist.m3u8">
-  <h2>Esmoriz</h2>
-  <video id="video26" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('silvalde')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('silvalde')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video26')" title="Refresh">↻</button>
-    <span class="sep">|</span>
     <a class="source-link" href="https://beachcam.meo.pt/livecams/esmoriz/" target="_blank">Beachcam</a>
   </div>
 </div>
 
 <div class="cam forecast-card" data-name="Cortegaça (Vila do Surf) HD" data-key="cortegaca_vila" data-forecast-key="cortegaca_vila">
   <h2>Cortegaça (Vila do Surf) HD</h2>
+  <video id="video26" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('cortegaca_vila')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('cortegaca_vila')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video26')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://surftotal.com/camaras-report/aveiro/cortegaca-hd" target="_blank">Surftotal</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Furadouro" data-key="bc_furadouro" data-forecast-key="cortegaca_vila" data-direct-stream="https://video-auth1.iol.pt/beachcam/furadouro/playlist.m3u8">
+  <h2>Furadouro</h2>
   <video id="video27" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('cortegaca_vila')" title="Forecast">☆☆☆☆☆</button>
@@ -1985,28 +2080,28 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video27')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://surftotal.com/camaras-report/aveiro/cortegaca-hd" target="_blank">Surftotal</a>
-  </div>
-</div>
-
-<div class="cam forecast-card" data-name="Furadouro" data-key="bc_furadouro" data-forecast-key="cortegaca_vila" data-direct-stream="https://video-auth1.iol.pt/beachcam/furadouro/playlist.m3u8">
-  <h2>Furadouro</h2>
-  <video id="video28" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('cortegaca_vila')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('cortegaca_vila')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video28')" title="Refresh">↻</button>
-    <span class="sep">|</span>
     <a class="source-link" href="https://beachcam.meo.pt/livecams/furadouro/" target="_blank">Beachcam</a>
   </div>
 </div>
 
 <div class="cam forecast-card" data-name="Praia da Torreira" data-key="bc_torreira" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/torreira/playlist.m3u8">
   <h2>Praia da Torreira</h2>
+  <video id="video28" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('barra_norte')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('barra_norte')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video28')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-da-torreira/" target="_blank">Beachcam</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Praia de São Jacinto | Barra" data-key="bc_sao_jacinto" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfarolbarra/playlist.m3u8">
+  <h2>Praia de São Jacinto | Barra</h2>
   <video id="video29" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('barra_norte')" title="Forecast">☆☆☆☆☆</button>
@@ -2017,12 +2112,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video29')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-da-torreira/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-sao-jacinto-barra/" target="_blank">Beachcam</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Praia de São Jacinto | Barra" data-key="bc_sao_jacinto" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfarolbarra/playlist.m3u8">
-  <h2>Praia de São Jacinto | Barra</h2>
+<div class="cam forecast-card" data-name="Praia da Barra | Beachcam" data-key="bc_barra" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/aveiro/playlist.m3u8">
+  <h2>Praia da Barra | Beachcam</h2>
   <video id="video30" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('barra_norte')" title="Forecast">☆☆☆☆☆</button>
@@ -2033,12 +2128,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video30')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-sao-jacinto-barra/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-da-barra/" target="_blank">Beachcam</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Praia da Barra | Beachcam" data-key="bc_barra" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/aveiro/playlist.m3u8">
-  <h2>Praia da Barra | Beachcam</h2>
+<div class="cam forecast-card" data-name="Costa Nova" data-key="bc_costa_nova" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/costanova/playlist.m3u8">
+  <h2>Costa Nova</h2>
   <video id="video31" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('barra_norte')" title="Forecast">☆☆☆☆☆</button>
@@ -2049,28 +2144,28 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video31')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-da-barra/" target="_blank">Beachcam</a>
-  </div>
-</div>
-
-<div class="cam forecast-card" data-name="Costa Nova" data-key="bc_costa_nova" data-forecast-key="barra_norte" data-direct-stream="https://video-auth1.iol.pt/beachcam/costanova/playlist.m3u8">
-  <h2>Costa Nova</h2>
-  <video id="video32" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('barra_norte')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('barra_norte')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video32')" title="Refresh">↻</button>
-    <span class="sep">|</span>
     <a class="source-link" href="https://beachcam.meo.pt/livecams/costa-nova/" target="_blank">Beachcam</a>
   </div>
 </div>
 
 <div class="cam forecast-card" data-name="Praia de Mira | Beachcam" data-key="bc_mira" data-forecast-key="mira" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcmira/playlist.m3u8">
   <h2>Praia de Mira | Beachcam</h2>
+  <video id="video32" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('mira')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('mira')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video32')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-mira/" target="_blank">Beachcam</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Praia da Tocha" data-key="bc_tocha" data-forecast-key="mira" data-direct-stream="https://video-auth1.iol.pt/beachcam/bctocha/playlist.m3u8">
+  <h2>Praia da Tocha</h2>
   <video id="video33" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('mira')" title="Forecast">☆☆☆☆☆</button>
@@ -2081,28 +2176,28 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video33')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-de-mira/" target="_blank">Beachcam</a>
-  </div>
-</div>
-
-<div class="cam forecast-card" data-name="Praia da Tocha" data-key="bc_tocha" data-forecast-key="mira" data-direct-stream="https://video-auth1.iol.pt/beachcam/bctocha/playlist.m3u8">
-  <h2>Praia da Tocha</h2>
-  <video id="video34" controls autoplay muted playsinline preload="none"></video>
-  <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('mira')" title="Forecast">☆☆☆☆☆</button>
-    <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('mira')" title="Forecast energy">-- kJ</button>
-    <span class="sep">|</span>
-    <span class="wind-pill">-- m/s</span>
-    <span class="sep">|</span>
-    <button class="refresh-icon" onclick="refreshCam('video34')" title="Refresh">↻</button>
-    <span class="sep">|</span>
     <a class="source-link" href="https://beachcam.meo.pt/livecams/praia-da-tocha/" target="_blank">Beachcam</a>
   </div>
 </div>
 
 <div class="cam forecast-card" data-name="Murtinheira" data-key="bc_murtinheira" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcmurtinheira/playlist.m3u8">
   <h2>Murtinheira</h2>
+  <video id="video34" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video34')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/murtinheira/" target="_blank">Beachcam</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Figueira da Foz | Buarcos" data-key="bc_figueira_buarcos" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfigueiradois/playlist.m3u8">
+  <h2>Figueira da Foz | Buarcos</h2>
   <video id="video35" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
@@ -2113,12 +2208,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video35')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/murtinheira/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-tamargueira/" target="_blank">Beachcam</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Figueira da Foz | Buarcos" data-key="bc_figueira_buarcos" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfigueiradois/playlist.m3u8">
-  <h2>Figueira da Foz | Buarcos</h2>
+<div class="cam forecast-card" data-name="Figueira da Foz | Panorâmica" data-key="bc_figueira_panoramica" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/figueiradafoz/playlist.m3u8">
+  <h2>Figueira da Foz | Panorâmica</h2>
   <video id="video36" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
@@ -2129,12 +2224,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video36')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-tamargueira/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-cabedelo-buarcos/" target="_blank">Beachcam</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Figueira da Foz | Panorâmica" data-key="bc_figueira_panoramica" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/figueiradafoz/playlist.m3u8">
-  <h2>Figueira da Foz | Panorâmica</h2>
+<div class="cam forecast-card" data-name="Praia do Cabedelo (Figueira da Foz)" data-key="figueira_cabedelo" data-forecast-key="figueira_cabedelo">
+  <h2>Praia do Cabedelo (Figueira da Foz)</h2>
   <video id="video37" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
@@ -2145,12 +2240,12 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video37')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-cabedelo-buarcos/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://surftotal.com/camaras-report/figueira-da-foz/praia-do-cabedelo-hd" target="_blank">Surftotal</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Praia do Cabedelo (Figueira da Foz)" data-key="figueira_cabedelo" data-forecast-key="figueira_cabedelo">
-  <h2>Praia do Cabedelo (Figueira da Foz)</h2>
+<div class="cam forecast-card" data-name="Figueira da Foz | Cabedelo Beachcam" data-key="bc_figueira_cabedelo" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfigueiracabeledo/playlist.m3u8">
+  <h2>Figueira da Foz | Cabedelo Beachcam</h2>
   <video id="video38" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
     <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
@@ -2161,23 +2256,55 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video38')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://surftotal.com/camaras-report/figueira-da-foz/praia-do-cabedelo-hd" target="_blank">Surftotal</a>
+    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-cabedelo/" target="_blank">Beachcam</a>
   </div>
 </div>
 
-<div class="cam forecast-card" data-name="Figueira da Foz | Cabedelo Beachcam" data-key="bc_figueira_cabedelo" data-forecast-key="figueira_cabedelo" data-direct-stream="https://video-auth1.iol.pt/beachcam/bcfigueiracabeledo/playlist.m3u8">
-  <h2>Figueira da Foz | Cabedelo Beachcam</h2>
+<div class="cam forecast-card" data-name="Nazaré | Praia do Norte Panorâmica HD" data-key="nazare_norte" data-forecast-key="nazare_norte">
+  <h2>Nazaré | Praia do Norte Panorâmica HD</h2>
   <video id="video39" controls autoplay muted playsinline preload="none"></video>
   <div class="cam-footer">
-    <button class="forecast-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast">☆☆☆☆☆</button>
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
     <span class="sep">|</span>
-    <button class="energy-pill" onclick="showForecast('figueira_cabedelo')" title="Forecast energy">-- kJ</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
     <span class="sep">|</span>
     <span class="wind-pill">-- m/s</span>
     <span class="sep">|</span>
     <button class="refresh-icon" onclick="refreshCam('video39')" title="Refresh">↻</button>
     <span class="sep">|</span>
-    <a class="source-link" href="https://beachcam.meo.pt/livecams/figueira-da-foz-cabedelo/" target="_blank">Beachcam</a>
+    <a class="source-link" href="https://surftotal.com/camaras-report/nazare/nazare-panoramica-praia-norte" target="_blank">Surftotal</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Nazaré HD" data-key="nazare" data-forecast-key="nazare">
+  <h2>Nazaré HD</h2>
+  <video id="video40" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('nazare')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('nazare')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video40')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://surftotal.com/camaras-report/nazare/nazare-hd" target="_blank">Surftotal</a>
+  </div>
+</div>
+
+<div class="cam forecast-card" data-name="Nazaré | Praias Sul HD" data-key="nazare_sul" data-forecast-key="nazare_sul">
+  <h2>Nazaré | Praias Sul HD</h2>
+  <video id="video41" controls autoplay muted playsinline preload="none"></video>
+  <div class="cam-footer">
+    <button class="forecast-pill" onclick="showForecast('nazare_sul')" title="Forecast">☆☆☆☆☆</button>
+    <span class="sep">|</span>
+    <button class="energy-pill" onclick="showForecast('nazare_sul')" title="Forecast energy">-- kJ</button>
+    <span class="sep">|</span>
+    <span class="wind-pill">-- m/s</span>
+    <span class="sep">|</span>
+    <button class="refresh-icon" onclick="refreshCam('video41')" title="Refresh">↻</button>
+    <span class="sep">|</span>
+    <a class="source-link" href="https://surftotal.com/camaras-report/nazare/nazare-praias-sul" target="_blank">Surftotal</a>
   </div>
 </div>
 <!-- ONLINE_CAMS_END -->
@@ -2186,7 +2313,7 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
 <section class="offline-section" aria-labelledby="offline-title">
   <div class="offline-heading" id="offline-title">
     <span>Offline cameras</span>
-    <span class="offline-count">11 unavailable</span>
+    <span class="offline-count">19 unavailable</span>
   </div>
   <div class="offline-list">
 <!-- OFFLINE_CAMS_START -->
@@ -2263,6 +2390,18 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
   </div>
 </div>
 
+<div class="offline-item forecast-card" data-name="Matosinhos - Vagas Bar HD" data-key="vagas" data-forecast-key="vagas">
+  <div class="offline-main">
+    <span class="offline-name">Matosinhos - Vagas Bar HD</span>
+    <a class="source-link" href="https://surftotal.com/camaras-report/grande-porto-douro-litoral/matosinhos-vagas-bar" target="_blank">Surftotal</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('vagas')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('vagas')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
 <div class="offline-item forecast-card" data-name="Porto | Homem do Leme" data-key="bc_homem_do_leme" data-forecast-key="matosinhos">
   <div class="offline-main">
     <span class="offline-name">Porto | Homem do Leme</span>
@@ -2322,15 +2461,102 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <span class="wind-pill">-- m/s</span>
   </div>
 </div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Praia do Norte | Beachcam" data-key="bc_nazare_norte" data-forecast-key="nazare_norte">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Praia do Norte | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/praia-do-norte-canhao-nazare/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Praia do Norte Panorâmica | Beachcam" data-key="bc_nazare_panoramica" data-forecast-key="nazare_norte">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Praia do Norte Panorâmica | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/praia-do-norte-panoramica/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Forte S. Miguel Arcanjo | Beachcam" data-key="bc_nazare_forte" data-forecast-key="nazare_norte">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Forte S. Miguel Arcanjo | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/nazare-forte-sao-miguel-arcanjo/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Pedra do Guilhim | Beachcam" data-key="bc_nazare_guilhim" data-forecast-key="nazare_norte">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Pedra do Guilhim | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/nazare-forte-sao-miguel-arcanjo-pedra-do-guilhim/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Forte S. Miguel Arcanjo | Canhão | Beachcam" data-key="bc_nazare_canhao" data-forecast-key="nazare_norte">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Forte S. Miguel Arcanjo | Canhão | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/nazare-forte-sao-miguel-arcanjo-canhao-da-nazare/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare_norte')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare_norte')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Baía | Beachcam" data-key="bc_nazare_baia" data-forecast-key="nazare">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Baía | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/nazare-forte-sao-miguel-arcanjo-baia/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
+
+<div class="offline-item forecast-card" data-name="Nazaré | Praia da Vila | Beachcam" data-key="bc_nazare_vila" data-forecast-key="nazare">
+  <div class="offline-main">
+    <span class="offline-name">Nazaré | Praia da Vila | Beachcam</span>
+    <a class="source-link" href="https://back-office.beachcam.pt/livecams/praia-da-nazare/" target="_blank">Beachcam — view on provider</a>
+  </div>
+  <div class="offline-stats">
+    <button class="forecast-pill" onclick="showForecast('nazare')" title="Forecast">☆☆☆☆☆</button>
+    <button class="energy-pill" onclick="showForecast('nazare')" title="Forecast energy">-- kJ</button>
+    <span class="wind-pill">-- m/s</span>
+  </div>
+</div>
 <!-- OFFLINE_CAMS_END -->
 
   </div>
 </section>
 
 <details class="latest-updates">
-  <summary>Latest update: Sep 19, 2026 — find the nearest live cameras with Nearby</summary>
+  <summary>Latest update: Dec 20, 2026 — Expanded camera coverage to Nazaré, including Praia do Norte and the surrounding beaches.</summary>
   <h3>Latest updates</h3>
   <ul>
+    <li>Dec 20, 2026 — Expanded camera coverage to Nazaré, including Praia do Norte and the surrounding beaches.</li>
+    <li>Sep 19, 2026 — Nearby now shows more cameras on mobile</li>
+    <li>Sep 19, 2026 — Nearby, Favorites and Best now keep relevant offline spots visible with surf data</li>
     <li>Sep 19, 2026 — Added Nearby to show the closest available cameras with distance labels</li>
     <li>Sep 19, 2026 — Location stays in your browser and is never stored or sent anywhere</li>
     <li>Sep 11, 2026 — Surf ratings now account for nearshore wave energy</li>
@@ -2338,15 +2564,15 @@ video { aspect-ratio:16/9; min-height:0; object-fit:cover; }
     <li>Sep 11, 2026 — Added feedback and suggestions form</li>
     <li>Sep 8, 2026 — Improved camera loading, reducing unnecessary traffic by up to 80%+ during heavy browsing</li>
     <li>Sep 8, 2026 — Favorites and selected tab persist after reload</li>
-    <li>Sep 8, 2026 — Offscreen/background cameras stop streaming</li>
-    <li>Sep 8, 2026 — Mobile streaming optimized</li>
-    <li>Jul 27, 2026 — Cleaner offline camera cards</li>
-    <li>Jul 27, 2026 — Fixed incorrect offline status for the Ferrari camera</li>
-    <li>Jul 27, 2026 — Improved availability checks for Homem do Leme, Carneiro and Beachcam Ofir</li>
   </ul>
   <details class="updates-more">
     <summary>More</summary>
     <ul>
+      <li>Sep 8, 2026 — Offscreen/background cameras stop streaming</li>
+      <li>Sep 8, 2026 — Mobile streaming optimized</li>
+      <li>Jul 27, 2026 — Cleaner offline camera cards</li>
+      <li>Jul 27, 2026 — Fixed incorrect offline status for the Ferrari camera</li>
+      <li>Jul 27, 2026 — Improved availability checks for Homem do Leme, Carneiro and Beachcam Ofir</li>
       <li>Jul 24, 2026 — Corrected tide data source attribution</li>
       <li>Jul 3, 2026 — Added sea temperature to surf statistics</li>
       <li>Jul 3, 2026 — Added precise camera locations and location-specific forecasts</li>
