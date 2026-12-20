@@ -210,31 +210,31 @@
     },
     "bc_nazare_norte": {
       "name": "Nazaré | Praia do Norte | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_panoramica": {
       "name": "Nazaré | Praia do Norte Panorâmica | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_forte": {
       "name": "Nazaré | Forte S. Miguel Arcanjo | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_guilhim": {
       "name": "Nazaré | Pedra do Guilhim | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_canhao": {
       "name": "Nazaré | Forte S. Miguel Arcanjo | Canhão | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_baia": {
       "name": "Nazaré | Baía | Beachcam",
-      "status": "offline"
+      "status": "online"
     },
     "bc_nazare_vila": {
       "name": "Nazaré | Praia da Vila | Beachcam",
-      "status": "offline"
+      "status": "online"
     }
   }
 }
